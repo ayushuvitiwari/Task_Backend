@@ -10,6 +10,22 @@ async function nextCode(counterKey, prefix, pad = 4, session = null) {
   return `${prefix}-${String(num).padStart(pad, '0')}`;
 }
 
+async function reserveCodes(counterKey, prefix, count, pad = 4, session = null) {
+  if (count <= 0) return [];
+  const doc = await Counter.findByIdAndUpdate(
+    counterKey,
+    { $inc: { seq: count } },
+    { upsert: true, returnDocument: 'after', session: session || undefined }
+  );
+  const end = doc ? doc.seq : count;
+  const start = end - count + 1;
+  const codes = [];
+  for (let i = start; i <= end; i++) {
+    codes.push(`${prefix}-${String(i).padStart(pad, '0')}`);
+  }
+  return codes;
+}
+
 async function getSetting(key, fallback = null) {
   const row = await SystemSetting.findOne({ key }).lean();
   return row ? row.value : fallback;
@@ -21,6 +37,7 @@ function isValidObjectId(id) {
 
 module.exports = {
   nextCode,
+  reserveCodes,
   getSetting,
   isValidObjectId
 };

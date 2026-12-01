@@ -1,3 +1,4 @@
+const dns = require('node:dns');
 const mongoose = require('mongoose');
 const env = require('./env');
 const { RolePermission, SystemSetting, User, VehicleAdAssignment } = require('../model');
@@ -188,10 +189,29 @@ async function ensureRolesAndSettings() {
   }
 }
 
+function normalizeMongoUri(rawUri) {
+  try {
+    const u = new URL(rawUri);
+    if (!u.pathname || u.pathname === '/') {
+      u.pathname = '/evijay_ads';
+    }
+    return u.toString();
+  } catch {
+    return rawUri;
+  }
+}
+
 async function connectDb(customUri) {
-  const uri = customUri || env.MONGO_URI;
+  const uri = normalizeMongoUri(customUri || env.MONGO_URI);
   if (mongoose.connection.readyState === 1 && connectedUri === uri && initialized) {
     return mongoose.connection;
+  }
+
+  if (uri.startsWith('mongodb+srv://')) {
+    const servers = dns.getServers();
+    if (servers.length === 0 || servers.every((s) => s === '127.0.0.1' || s === '::1')) {
+      dns.setServers(['8.8.8.8', '1.1.1.1']);
+    }
   }
 
   if (mongoose.connection.readyState !== 0 && connectedUri !== uri) {

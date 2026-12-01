@@ -1,5 +1,5 @@
 const { withTransaction } = require('../config/db');
-const { nextCode } = require('../utils/codes');
+const { nextCode, reserveCodes } = require('../utils/codes');
 const { writeAuditLog, createNotification } = require('../utils/audit');
 const { syncAssignmentEarnings } = require('./earningsService');
 const { AppError } = require('../middleware/error');
@@ -12,6 +12,8 @@ const {
   VehicleAdAssignment,
   AdStatusHistory,
   PartnerEarning,
+  Notification,
+  AuditLog,
   serialize
 } = require('../model');
 
@@ -71,23 +73,33 @@ async function createAssignmentsBatch({
       throw new AppError(400, 'Assignment start date/time must be before planned end date/time');
     }
 
-    // Pre-validate all vehicles and check conflicts BEFORE inserting any assignment
+    // Pre-validate all vehicles and check conflicts in bulk BEFORE inserting any assignment
+    const [vehiclesList, existingConflicts] = await Promise.all([
+      Vehicle.find({ _id: { $in: uniqueVehicleIds } }).session(session || null).lean(),
+      VehicleAdAssignment.find({
+        vehicle_id: { $in: uniqueVehicleIds },
+        status: { $in: ['ACTIVE', 'PAUSED'] }
+      }).session(session || null).lean()
+    ]);
+
+    const vehicleMap = new Map(vehiclesList.map((v) => [String(v._id), v]));
+    const partnerIds = Array.from(new Set(vehiclesList.map((v) => String(v.partner_id))));
+    const partnersList = await Partner.find({ _id: { $in: partnerIds } }).session(session || null).lean();
+    const partnerMap = new Map(partnersList.map((p) => [String(p._id), p]));
+    const conflictMap = new Map(existingConflicts.map((c) => [String(c.vehicle_id), c]));
+
     const vehicleRecords = [];
     for (const vehicleId of uniqueVehicleIds) {
-      const vehicle = await Vehicle.findById(vehicleId).session(session || null);
+      const vehicle = vehicleMap.get(vehicleId);
       if (!vehicle) {
         throw new AppError(404, `Vehicle ID ${vehicleId} not found`);
       }
-      const partner = await Partner.findById(vehicle.partner_id).session(session || null);
+      const partner = partnerMap.get(String(vehicle.partner_id));
       if (!partner || vehicle.approval_status !== 'APPROVED' || partner.approval_status !== 'APPROVED') {
         throw new AppError(400, `Vehicle ${vehicle.vehicle_code} (${vehicle.registration_number}) is not approved for assignments`);
       }
 
-      const conflict = await VehicleAdAssignment.findOne({
-        vehicle_id: vehicle._id,
-        status: { $in: ['ACTIVE', 'PAUSED'] }
-      }).session(session || null).lean();
-
+      const conflict = conflictMap.get(String(vehicle._id));
       if (conflict) {
         const conflictCamp = await Campaign.findById(conflict.campaign_id).select('name').lean();
         throw new AppError(
@@ -107,75 +119,84 @@ async function createAssignmentsBatch({
       special_terms: specialTerms || null
     });
 
+    const asnCodes = await reserveCodes('vehicle_ad_assignments', 'ASN', vehicleRecords.length, 4, session);
     const createdAssignments = [];
     const createdIdsForRollback = [];
 
     try {
-      for (const { vehicle, partner } of vehicleRecords) {
-        const code = await nextCode('vehicle_ad_assignments', 'ASN', 4, session);
-        const [asnDoc] = await VehicleAdAssignment.create([{
-          assignment_code: code,
-          client_id: campaign.client_id,
-          campaign_id: campaign._id,
-          creative_id: creative._id,
-          vehicle_id: vehicle._id,
-          partner_id: vehicle.partner_id,
-          status: 'ACTIVE',
-          start_at: effectiveStart,
-          planned_end_at: effectiveEnd,
-          partner_daily_rate: rate,
-          earning_policy: earningPolicy,
-          earning_rule_snapshot: ruleSnapshot,
-          special_terms: specialTerms || null,
-          assigned_by: actor._id || actor.id
-        }], session ? { session } : {});
+      const asnPayloads = vehicleRecords.map(({ vehicle }, idx) => ({
+        assignment_code: asnCodes[idx],
+        client_id: campaign.client_id,
+        campaign_id: campaign._id,
+        creative_id: creative._id,
+        vehicle_id: vehicle._id,
+        partner_id: vehicle.partner_id,
+        status: 'ACTIVE',
+        start_at: effectiveStart,
+        planned_end_at: effectiveEnd,
+        partner_daily_rate: rate,
+        earning_policy: earningPolicy,
+        earning_rule_snapshot: ruleSnapshot,
+        special_terms: specialTerms || null,
+        assigned_by: actor._id || actor.id
+      }));
 
-        createdIdsForRollback.push(asnDoc._id);
+      const asnDocs = await VehicleAdAssignment.insertMany(asnPayloads, session ? { session } : {});
+      for (const d of asnDocs) createdIdsForRollback.push(d._id);
 
-        await AdStatusHistory.create([{
-          assignment_id: asnDoc._id,
-          vehicle_id: vehicle._id,
-          old_status: null,
-          new_status: 'ACTIVE',
-          reason: 'Campaign assigned by admin',
-          changed_by: actor._id || actor.id,
-          changed_by_name: actor.name
-        }], session ? { session } : {});
+      const historyPayloads = asnDocs.map((d) => ({
+        assignment_id: d._id,
+        vehicle_id: d.vehicle_id,
+        old_status: null,
+        new_status: 'ACTIVE',
+        reason: 'Campaign assigned by admin',
+        changed_by: actor._id || actor.id,
+        changed_by_name: actor.name
+      }));
+      await AdStatusHistory.insertMany(historyPayloads, session ? { session } : {});
 
-        await Vehicle.updateOne(
-          { _id: vehicle._id },
-          { $set: { physical_cover_status: 'PENDING_VERIFICATION' } },
-          session ? { session } : {}
-        );
+      await Vehicle.updateMany(
+        { _id: { $in: vehicleRecords.map((r) => r.vehicle._id) } },
+        { $set: { physical_cover_status: 'PENDING_VERIFICATION' } },
+        session ? { session } : {}
+      );
 
-        const todayStr = new Date().toISOString().slice(0, 10);
-        if (effectiveStart.toISOString().slice(0, 10) <= todayStr) {
+      const todayStr = new Date().toISOString().slice(0, 10);
+      if (effectiveStart.toISOString().slice(0, 10) <= todayStr) {
+        for (const asnDoc of asnDocs) {
           await syncAssignmentEarnings(asnDoc._id, todayStr, actor, session);
         }
+      }
 
-        await createNotification({
-          userId: partner.user_id,
+      const notifPayloads = asnDocs.map((asnDoc, idx) => {
+        const { vehicle, partner } = vehicleRecords[idx];
+        return {
+          user_id: partner.user_id,
           portal: 'PARTNER',
+          channel: 'IN_APP',
           title: 'New Ad Assigned',
           message: `Campaign "${campaign.name}" (${client.company_name}) assigned to your vehicle ${vehicle.vehicle_code} at ₹${rate}/day.`,
-          entityType: 'vehicle_ad_assignments',
-          entityId: String(asnDoc._id),
-          session
-        });
+          entity_type: 'vehicle_ad_assignments',
+          entity_id: String(asnDoc._id)
+        };
+      });
+      await Notification.insertMany(notifPayloads, session ? { session } : {});
 
+      const auditPayloads = asnDocs.map((asnDoc) => {
         const out = serialize(asnDoc);
         createdAssignments.push(out);
-
-        await writeAuditLog({
-          actor,
+        return {
+          actor_user_id: actor._id || actor.id,
+          actor_role: actor.role_code,
+          actor_name: actor.name,
           action: 'ASSIGNMENT_CREATED',
-          entityType: 'vehicle_ad_assignments',
-          entityId: out.id,
-          clientId: campaign.client_id,
-          after: out,
-          session
-        });
-      }
+          entity_type: 'vehicle_ad_assignments',
+          entity_id: out.id,
+          client_id: campaign.client_id,
+          after_json: JSON.stringify(out)
+        };
+      });
+      await AuditLog.insertMany(auditPayloads, session ? { session } : {});
     } catch (err) {
       // Compensating cleanup on standalone MongoDB when a parallel E11000 conflict occurs
       if (!session && createdIdsForRollback.length > 0) {

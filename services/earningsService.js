@@ -1,5 +1,5 @@
 const { withTransaction } = require('../config/db');
-const { nextCode } = require('../utils/codes');
+const { nextCode, reserveCodes } = require('../utils/codes');
 const { writeAuditLog, createNotification } = require('../utils/audit');
 const { AppError } = require('../middleware/error');
 const { VehicleAdAssignment, PartnerEarning, PartnerPayout, Partner, serialize } = require('../model');
@@ -55,12 +55,17 @@ async function syncAssignmentEarnings(assignmentId, targetDateStr = null, actor 
   }).select('earning_date').session(session || null).lean();
   const existingSet = new Set(existingRows.map((r) => r.earning_date));
 
+  const missingDates = allDates.filter((d) => !existingSet.has(d));
+  if (missingDates.length === 0) {
+    return { accrued_days: 0, added_amount: 0 };
+  }
+
+  const codes = await reserveCodes('partner_earnings', 'ERN', missingDates.length, 5, session);
   let addedDays = 0;
   let addedAmount = 0;
   const docsToInsert = [];
 
-  for (const d of allDates) {
-    if (existingSet.has(d)) continue;
+  missingDates.forEach((d, idx) => {
     let eligibleDay = 1;
     let amount = Number(assignment.partner_daily_rate);
 
@@ -73,9 +78,8 @@ async function syncAssignmentEarnings(assignmentId, targetDateStr = null, actor 
       }
     }
 
-    const code = await nextCode('partner_earnings', 'ERN', 5, session);
     docsToInsert.push({
-      earning_code: code,
+      earning_code: codes[idx],
       partner_id: assignment.partner_id,
       vehicle_id: assignment.vehicle_id,
       assignment_id: assignment._id,
@@ -89,7 +93,7 @@ async function syncAssignmentEarnings(assignmentId, targetDateStr = null, actor 
     });
     addedDays += eligibleDay;
     addedAmount += amount;
-  }
+  });
 
   if (docsToInsert.length > 0) {
     await PartnerEarning.insertMany(docsToInsert, session ? { session } : {});
