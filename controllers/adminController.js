@@ -5,7 +5,14 @@ const { nextCode, getSetting, isValidObjectId } = require('../utils/codes');
 const { computeGpsFreshness, detectRouteGaps, toIsoTimestamp } = require('../utils/gps');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog, createNotification } = require('../utils/audit');
-const { createAssignmentsBatch, updateAssignmentStatus } = require('../services/assignmentService');
+const {
+  resolvePricingForVehicle,
+  expireOverdueAssignments,
+  createAssignmentsBatch,
+  addSpacesToActiveAssignment,
+  updateAssignmentStatus
+} = require('../services/assignmentService');
+const { computeAssignmentDayStats } = require('../services/earningsService');
 const { AppError } = require('../middleware/error');
 const {
   User,
@@ -26,6 +33,8 @@ const {
   ClientInvoice,
   ClientPayment,
   SupportTicket,
+  AdSpaceCatalog,
+  CityAdPricing,
   serialize
 } = require('../model');
 
@@ -1040,6 +1049,7 @@ async function createPartnerByAdmin(req, res) {
     city,
     operating_zone,
     registration_number,
+    vehicle_category = 'E_RICKSHAW',
     vehicle_model,
     driver_photo,
     vehicle_photo,
@@ -1103,12 +1113,14 @@ async function createPartnerByAdmin(req, res) {
 
     const vehicleCode = await nextCode('vehicles', 'VH', 4, session);
     const vehiclePhotoUrl = saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode);
+    const validCategory = ['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category) ? vehicle_category : 'E_RICKSHAW';
     const [vDoc] = await Vehicle.create([{
       vehicle_code: vehicleCode,
       partner_id: pDoc._id,
       registration_number: cleanReg,
       masked_identifier: `${vehicleCode} (${maskVehicleRegistration(cleanReg)})`,
-      vehicle_model: vehicle_model || 'E-Rickshaw',
+      vehicle_category: validCategory,
+      vehicle_model: vehicle_model || (validCategory === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'),
       city: city.trim(),
       operating_zone: operating_zone || null,
       vehicle_photo_url: vehiclePhotoUrl,
@@ -1245,10 +1257,12 @@ async function approveOrRejectPartner(req, res) {
 }
 
 async function listVehicles(req, res) {
-  const { city, approval_status, ad_state, gps_state, search, eligible_only } = req.query;
+  await expireOverdueAssignments().catch(() => {});
+  const { city, approval_status, ad_state, gps_state, vehicle_category, search, eligible_only } = req.query;
   const query = {};
   if (city) query.city = new RegExp(`^${String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
   if (approval_status) query.approval_status = approval_status;
+  if (vehicle_category) query.vehicle_category = vehicle_category;
   if (eligible_only === 'true') query.approval_status = 'APPROVED';
 
   const [vehs, activeAsn, staleMins, unavailMins] = await Promise.all([
@@ -1291,9 +1305,13 @@ async function listVehicles(req, res) {
       active_start_at: a?.start_at || null,
       active_planned_end_at: a?.planned_end_at || null,
       active_partner_rate: a?.partner_daily_rate || null,
+      active_advertiser_price_per_day: a?.advertiser_price_per_day || null,
+      active_ad_spaces: a?.ad_spaces || [],
+      active_total_valid_days: a?.total_valid_days || 0,
       active_physical_verified: Boolean(a?.physical_verified),
       active_campaign_id: a?.campaign_id ? String(a.campaign_id._id) : null,
       active_campaign_name: a?.campaign_id?.name || null,
+      active_client_id: a?.client_id ? String(a.client_id._id) : null,
       active_client_name: a?.client_id?.company_name || null,
       gps_freshness: gpsFreshness,
       facts: {
@@ -1394,20 +1412,257 @@ async function getVehicleGpsHistory(req, res) {
 }
 
 // --- ASSIGNMENTS & INSTALLATIONS (3.5) ---
+async function listAdSpaces(req, res) {
+  const { vehicle_category, active_only } = req.query;
+  const query = {};
+  if (vehicle_category) query.vehicle_category = vehicle_category;
+  if (active_only === 'true') query.is_active = true;
+  const spaces = await AdSpaceCatalog.find(query).sort({ vehicle_category: 1, space_code: 1 }).lean();
+  res.json({ spaces: spaces.map(serialize) });
+}
+
+async function createAdSpace(req, res) {
+  const {
+    vehicle_category = 'TAXI_CAB',
+    name,
+    default_advertiser_price_per_day = 150,
+    default_driver_payment_per_day = 90,
+    description = null
+  } = req.body || {};
+
+  if (!['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category)) {
+    throw new AppError(400, 'vehicle_category must be E_RICKSHAW or TAXI_CAB');
+  }
+  if (!name || !String(name).trim()) {
+    throw new AppError(400, 'Advertisement space name is required');
+  }
+
+  const cleanName = String(name).trim();
+  const existing = await AdSpaceCatalog.findOne({
+    vehicle_category,
+    name: new RegExp(`^${cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+  }).lean();
+  if (existing) {
+    throw new AppError(409, `Advertisement space "${cleanName}" already exists for ${vehicle_category}`);
+  }
+
+  const spaceCode = await nextCode('ad_space_catalog', 'SPC', 3);
+  const doc = await AdSpaceCatalog.create({
+    space_code: spaceCode,
+    vehicle_category,
+    name: cleanName,
+    default_advertiser_price_per_day: Number(default_advertiser_price_per_day),
+    default_driver_payment_per_day: Number(default_driver_payment_per_day),
+    description: description || null,
+    is_active: true
+  });
+
+  const space = serialize(doc);
+  await writeAuditLog({
+    actor: req.user,
+    action: 'AD_SPACE_CREATED',
+    entityType: 'ad_space_catalog',
+    entityId: space.id,
+    after: space
+  });
+  res.status(201).json({ space });
+}
+
+async function updateAdSpace(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Advertisement space not found');
+  const existing = await AdSpaceCatalog.findById(id);
+  if (!existing) throw new AppError(404, 'Advertisement space not found');
+
+  const { name, default_advertiser_price_per_day, default_driver_payment_per_day, description, is_active } = req.body || {};
+  if (name !== undefined && String(name).trim()) existing.name = String(name).trim();
+  if (default_advertiser_price_per_day !== undefined) existing.default_advertiser_price_per_day = Number(default_advertiser_price_per_day);
+  if (default_driver_payment_per_day !== undefined) existing.default_driver_payment_per_day = Number(default_driver_payment_per_day);
+  if (description !== undefined) existing.description = description;
+  if (is_active !== undefined) existing.is_active = Boolean(is_active);
+  await existing.save();
+
+  res.json({ space: serialize(existing) });
+}
+
+async function listCityPricing(req, res) {
+  const { city, vehicle_category, status } = req.query;
+  const query = {};
+  if (city) query.city_lower = String(city).trim().toLowerCase();
+  if (vehicle_category) query.vehicle_category = vehicle_category;
+  if (status) query.status = status;
+
+  const docs = await CityAdPricing.find(query)
+    .sort({ city: 1, vehicle_category: 1, ad_space: 1 })
+    .lean();
+
+  res.json({ pricing: docs.map(serialize) });
+}
+
+async function upsertCityPricing(req, res) {
+  const {
+    city,
+    vehicle_category,
+    ad_space,
+    advertiser_price_per_day,
+    driver_payment_per_day,
+    monthly_discount_pct = 0,
+    quarterly_discount_pct = 0,
+    half_yearly_discount_pct = 0,
+    status = 'ACTIVE'
+  } = req.body || {};
+
+  if (!city || !vehicle_category || !ad_space) {
+    throw new AppError(400, 'city, vehicle_category, and ad_space are required');
+  }
+  if (!['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category)) {
+    throw new AppError(400, 'vehicle_category must be E_RICKSHAW or TAXI_CAB');
+  }
+
+  const advPrice = Number(advertiser_price_per_day);
+  const drvPrice = Number(driver_payment_per_day);
+  if (!Number.isFinite(advPrice) || advPrice < 0 || !Number.isFinite(drvPrice) || drvPrice < 0) {
+    throw new AppError(400, 'advertiser_price_per_day and driver_payment_per_day must be valid non-negative numbers');
+  }
+
+  const cleanCity = String(city).trim();
+  const cleanSpace = String(ad_space).trim();
+  const cityLower = cleanCity.toLowerCase();
+
+  let doc = await CityAdPricing.findOne({
+    city_lower: cityLower,
+    vehicle_category,
+    ad_space: cleanSpace
+  });
+
+  const before = doc ? serialize(doc) : null;
+  if (doc) {
+    doc.city = cleanCity;
+    doc.advertiser_price_per_day = advPrice;
+    doc.driver_payment_per_day = drvPrice;
+    doc.monthly_discount_pct = Number(monthly_discount_pct || 0);
+    doc.quarterly_discount_pct = Number(quarterly_discount_pct || 0);
+    doc.half_yearly_discount_pct = Number(half_yearly_discount_pct || 0);
+    doc.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    doc.updated_by = req.user._id;
+    await doc.save();
+  } else {
+    const pricingCode = await nextCode('city_ad_pricing', 'PRC', 4);
+    doc = await CityAdPricing.create({
+      pricing_code: pricingCode,
+      city: cleanCity,
+      city_lower: cityLower,
+      vehicle_category,
+      ad_space: cleanSpace,
+      advertiser_price_per_day: advPrice,
+      driver_payment_per_day: drvPrice,
+      monthly_discount_pct: Number(monthly_discount_pct || 0),
+      quarterly_discount_pct: Number(quarterly_discount_pct || 0),
+      half_yearly_discount_pct: Number(half_yearly_discount_pct || 0),
+      status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+      updated_by: req.user._id
+    });
+  }
+
+  const saved = serialize(doc);
+  await writeAuditLog({
+    actor: req.user,
+    action: before ? 'CITY_PRICING_UPDATED' : 'CITY_PRICING_CREATED',
+    entityType: 'city_ad_pricing',
+    entityId: saved.id,
+    before,
+    after: saved
+  });
+
+  res.status(before ? 200 : 201).json({ pricing: saved });
+}
+
+async function updateCityPricing(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Pricing record not found');
+  const doc = await CityAdPricing.findById(id);
+  if (!doc) throw new AppError(404, 'Pricing record not found');
+
+  const before = serialize(doc);
+  const {
+    advertiser_price_per_day,
+    driver_payment_per_day,
+    monthly_discount_pct,
+    quarterly_discount_pct,
+    half_yearly_discount_pct,
+    status
+  } = req.body || {};
+
+  if (advertiser_price_per_day !== undefined) doc.advertiser_price_per_day = Number(advertiser_price_per_day);
+  if (driver_payment_per_day !== undefined) doc.driver_payment_per_day = Number(driver_payment_per_day);
+  if (monthly_discount_pct !== undefined) doc.monthly_discount_pct = Number(monthly_discount_pct);
+  if (quarterly_discount_pct !== undefined) doc.quarterly_discount_pct = Number(quarterly_discount_pct);
+  if (half_yearly_discount_pct !== undefined) doc.half_yearly_discount_pct = Number(half_yearly_discount_pct);
+  if (status !== undefined) doc.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+  doc.updated_by = req.user._id;
+  await doc.save();
+
+  const updated = serialize(doc);
+  await writeAuditLog({
+    actor: req.user,
+    action: 'CITY_PRICING_UPDATED',
+    entityType: 'city_ad_pricing',
+    entityId: updated.id,
+    before,
+    after: updated
+  });
+
+  res.json({ pricing: updated });
+}
+
+async function calculateAssignmentPricing(req, res) {
+  const { city, vehicle_category = 'E_RICKSHAW', spaces, start_date, end_date, package_type = 'DAILY', discount_percent } = req.query;
+  const adSpaces = spaces
+    ? String(spaces).split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+
+  const resolved = await resolvePricingForVehicle({
+    city: city || 'Lucknow',
+    vehicleCategory: vehicle_category,
+    adSpaces,
+    packageType: package_type,
+    discountOverride: discount_percent !== undefined ? Number(discount_percent) : null
+  });
+
+  let totalDays = 1;
+  if (start_date && end_date) {
+    const startMs = new Date(`${start_date}T00:00:00Z`).getTime();
+    const endMs = new Date(`${end_date}T00:00:00Z`).getTime();
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      totalDays = Math.floor((endMs - startMs) / 86400000) + 1;
+    }
+  }
+
+  res.json({
+    ...resolved,
+    total_valid_days: totalDays,
+    total_advertiser_price: Number((resolved.advertiser_price_per_day * totalDays).toFixed(2)),
+    total_driver_earning: Number((resolved.driver_payment_per_day * totalDays).toFixed(2))
+  });
+}
+
 async function listAssignments(req, res) {
-  const { campaign_id, client_id, vehicle_id, status } = req.query;
+  await expireOverdueAssignments().catch(() => {});
+  const { campaign_id, client_id, vehicle_id, status, city, vehicle_category } = req.query;
   const query = {};
   if (campaign_id && isValidObjectId(campaign_id)) query.campaign_id = campaign_id;
   if (client_id && isValidObjectId(client_id)) query.client_id = client_id;
   if (vehicle_id && isValidObjectId(vehicle_id)) query.vehicle_id = vehicle_id;
   if (status) query.status = status;
+  if (city) query.city = new RegExp(`^${String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  if (vehicle_category) query.vehicle_category = vehicle_category;
 
   const [asns, allEarnings, staleMins, unavailMins] = await Promise.all([
     VehicleAdAssignment.find(query)
       .populate('client_id', 'company_name client_code')
       .populate('campaign_id', 'name campaign_code')
       .populate('creative_id', 'title artwork_url')
-      .populate('vehicle_id', 'vehicle_code registration_number masked_identifier last_gps_at physical_cover_status')
+      .populate('vehicle_id', 'vehicle_code registration_number masked_identifier vehicle_category city last_gps_at physical_cover_status')
       .populate('partner_id', 'partner_code full_name mobile')
       .sort({ _id: -1 })
       .lean(),
@@ -1423,6 +1678,7 @@ async function listAssignments(req, res) {
     const rows = allEarnings.filter((e) => String(e.assignment_id) === aId);
     const totalEarned = rows.reduce((s, r) => s + (r.entry_type === 'DEDUCTION' ? -Number(r.amount) : Number(r.amount)), 0);
     const eligibleDays = rows.filter((r) => r.entry_type === 'DAILY_ACCRUAL').reduce((s, r) => s + Number(r.eligible_days || 0), 0);
+    const dayStats = computeAssignmentDayStats(a, eligibleDays, totalEarned);
 
     return {
       ...serialize(a),
@@ -1437,6 +1693,8 @@ async function listAssignments(req, res) {
       artwork_url: a.creative_id?.artwork_url,
       vehicle_id: String(a.vehicle_id?._id || a.vehicle_id),
       vehicle_code: a.vehicle_id?.vehicle_code,
+      vehicle_category: a.vehicle_category || a.vehicle_id?.vehicle_category || 'E_RICKSHAW',
+      city: a.city || a.vehicle_id?.city || null,
       registration_number: a.vehicle_id?.registration_number,
       masked_identifier: a.vehicle_id?.masked_identifier,
       last_gps_at: a.vehicle_id?.last_gps_at,
@@ -1447,6 +1705,7 @@ async function listAssignments(req, res) {
       partner_mobile: a.partner_id?.mobile,
       total_earned: Number(totalEarned.toFixed(2)),
       eligible_days: Number(eligibleDays.toFixed(2)),
+      ...dayStats,
       gps_freshness: await computeGpsFreshness(a.vehicle_id?.last_gps_at, gpsSettings)
     };
   }));
@@ -1460,9 +1719,15 @@ async function createAssignments(req, res) {
     campaign_id,
     creative_id,
     vehicle_ids,
+    vehicle_category,
+    city,
+    ad_spaces,
     start_at,
     planned_end_at,
     partner_daily_rate,
+    advertiser_price_per_day,
+    package_type,
+    discount_percent,
     earning_policy,
     special_terms
   } = req.body || {};
@@ -1472,9 +1737,15 @@ async function createAssignments(req, res) {
     campaignId: campaign_id,
     creativeId: creative_id,
     vehicleIds: vehicle_ids,
+    vehicleCategory: vehicle_category || null,
+    city: city || null,
+    adSpaces: ad_spaces || null,
     startAt: start_at,
     plannedEndAt: planned_end_at,
     partnerDailyRate: partner_daily_rate,
+    advertiserPricePerDay: advertiser_price_per_day,
+    packageType: package_type || 'DAILY',
+    discountPercent: discount_percent !== undefined ? discount_percent : null,
     earningPolicy: earning_policy || 'ACTIVE_DAYS_ONLY',
     specialTerms: special_terms,
     actor: req.user
@@ -1484,6 +1755,23 @@ async function createAssignments(req, res) {
     message: `${assignments.length} vehicle assignment(s) created`,
     assignments
   });
+}
+
+async function updateAssignmentSpaces(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Assignment not found');
+  const { ad_spaces } = req.body || {};
+  const assignment = await addSpacesToActiveAssignment({
+    assignmentId: id,
+    adSpaces: ad_spaces,
+    actor: req.user
+  });
+  res.json({ assignment });
+}
+
+async function expireOverdueAssignmentsHandler(req, res) {
+  const expired_count = await expireOverdueAssignments({ actor: req.user });
+  res.json({ expired_count, message: `${expired_count} overdue assignment(s) expired` });
 }
 
 async function changeAssignmentState(req, res) {
@@ -1588,6 +1876,13 @@ module.exports = {
   getCampaignDetail,
   updateCampaign,
   addCampaignCreative,
+  listAdSpaces,
+  createAdSpace,
+  updateAdSpace,
+  listCityPricing,
+  upsertCityPricing,
+  updateCityPricing,
+  calculateAssignmentPricing,
   listPartners,
   createPartnerByAdmin,
   getPartnerDetail,
@@ -1597,6 +1892,8 @@ module.exports = {
   getVehicleGpsHistory,
   listAssignments,
   createAssignments,
+  updateAssignmentSpaces,
+  expireOverdueAssignmentsHandler,
   changeAssignmentState,
   recordInstallationVerification,
   getAssignmentHistory

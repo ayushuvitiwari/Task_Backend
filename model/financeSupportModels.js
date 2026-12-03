@@ -114,6 +114,30 @@ const auditLogSchema = new mongoose.Schema({
 });
 applySchemaOptions(auditLogSchema);
 
+const withdrawalRequestSchema = new mongoose.Schema({
+  withdrawal_code: { type: String, required: true, unique: true },
+  partner_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Partner', required: true, index: true },
+  amount: { type: Number, required: true, min: 1 },
+  payout_method: { type: String, enum: ['UPI', 'BANK', 'NEFT', 'IMPS', 'BANK_TRANSFER'], default: 'BANK' },
+  payout_account_masked: { type: String, default: null },
+  status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED', 'PAID'], default: 'PENDING' },
+  idempotency_key: { type: String, default: null },
+  requested_at: { type: Date, default: Date.now },
+  reviewed_at: { type: Date, default: null },
+  reviewed_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  paid_at: { type: Date, default: null },
+  payment_method: { type: String, default: null },
+  transaction_id: { type: String, default: null },
+  rejection_reason: { type: String, default: null },
+  notes: { type: String, default: null },
+  payout_id: { type: mongoose.Schema.Types.ObjectId, ref: 'PartnerPayout', default: null }
+});
+applySchemaOptions(withdrawalRequestSchema);
+withdrawalRequestSchema.index(
+  { partner_id: 1, idempotency_key: 1 },
+  { unique: true, partialFilterExpression: { idempotency_key: { $type: 'string' } } }
+);
+
 module.exports = {
   PartnerPayout: mongoose.model('PartnerPayout', partnerPayoutSchema, 'partner_payouts'),
   PartnerEarning: mongoose.model('PartnerEarning', partnerEarningSchema, 'partner_earnings'),
@@ -121,5 +145,6 @@ module.exports = {
   ClientPayment: mongoose.model('ClientPayment', clientPaymentSchema, 'client_payments'),
   SupportTicket: mongoose.model('SupportTicket', supportTicketSchema, 'support_tickets'),
   Notification: mongoose.model('Notification', notificationSchema, 'notifications'),
-  AuditLog: mongoose.model('AuditLog', auditLogSchema, 'audit_logs')
+  AuditLog: mongoose.model('AuditLog', auditLogSchema, 'audit_logs'),
+  WithdrawalRequest: mongoose.model('WithdrawalRequest', withdrawalRequestSchema, 'withdrawal_requests')
 };

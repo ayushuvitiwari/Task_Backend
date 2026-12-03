@@ -414,6 +414,7 @@ async function partnerRegister(req, res) {
     city,
     operating_zone,
     registration_number,
+    vehicle_category = 'E_RICKSHAW',
     vehicle_model,
     driver_photo,
     vehicle_photo,
@@ -495,12 +496,14 @@ async function partnerRegister(req, res) {
     const rcDocUrl = saveBase64Asset(rc_doc_photo, 'documents', `${vehicleCode}-rc`);
     const maskedId = `${vehicleCode} (${maskVehicleRegistration(cleanReg)})`;
 
+    const validCategory = ['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category) ? vehicle_category : 'E_RICKSHAW';
     await Vehicle.create([{
       vehicle_code: vehicleCode,
       partner_id: partnerDoc._id,
       registration_number: cleanReg,
       masked_identifier: maskedId,
-      vehicle_model: vehicle_model || 'E-Rickshaw',
+      vehicle_category: validCategory,
+      vehicle_model: vehicle_model || (validCategory === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'),
       city: city.trim(),
       operating_zone: operating_zone || null,
       vehicle_photo_url: vehiclePhotoUrl,

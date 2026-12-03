@@ -4,7 +4,8 @@ const { writeAuditLog, createNotification } = require('../utils/audit');
 const {
   syncAssignmentEarnings,
   addEarningAdjustment,
-  createPartnerPayout
+  createPartnerPayout,
+  reviewWithdrawalRequest
 } = require('../services/earningsService');
 const { AppError } = require('../middleware/error');
 const {
@@ -13,6 +14,7 @@ const {
   VehicleAdAssignment,
   PartnerEarning,
   PartnerPayout,
+  WithdrawalRequest,
   ClientInvoice,
   ClientPayment,
   Campaign,
@@ -456,6 +458,47 @@ async function recordInvoicePayment(req, res) {
   res.status(201).json(result);
 }
 
+async function listWithdrawals(req, res) {
+  const { status, partner_id } = req.query;
+  const query = {};
+  if (status) query.status = status;
+  if (partner_id && isValidObjectId(partner_id)) query.partner_id = partner_id;
+
+  const docs = await WithdrawalRequest.find(query)
+    .populate('partner_id', 'partner_code full_name mobile payout_masked payout_method')
+    .populate('reviewed_by', 'name')
+    .sort({ _id: -1 })
+    .lean();
+
+  const withdrawals = docs.map((w) => ({
+    ...serialize(w),
+    partner_id: String(w.partner_id?._id || w.partner_id),
+    partner_code: w.partner_id?.partner_code,
+    partner_name: w.partner_id?.full_name,
+    partner_mobile: w.partner_id?.mobile,
+    payout_masked: w.partner_id?.payout_masked,
+    reviewed_by_name: w.reviewed_by?.name || null
+  }));
+  res.json({ withdrawals });
+}
+
+async function updateWithdrawalStatus(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Withdrawal request not found');
+  const { action, payment_method, transaction_id, rejection_reason, notes } = req.body || {};
+
+  const updated = await reviewWithdrawalRequest({
+    withdrawalId: id,
+    action,
+    paymentMethod: payment_method,
+    transactionId: transaction_id,
+    rejectionReason: rejection_reason,
+    notes,
+    actor: req.user
+  });
+  res.json({ withdrawal: updated });
+}
+
 async function listAuditLogs(req, res) {
   const { entity_type, client_id, limit = 100 } = req.query;
   const query = {};
@@ -474,6 +517,8 @@ module.exports = {
   adjustEarning,
   listPayouts,
   processPayout,
+  listWithdrawals,
+  updateWithdrawalStatus,
   listInvoices,
   createInvoice,
   recordInvoicePayment,

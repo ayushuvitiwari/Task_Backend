@@ -2,7 +2,7 @@ const env = require('../config/env');
 const { connectDb, closeDb } = require('../config/db');
 const { hashPassword, encryptText, maskPayoutValue, maskVehicleRegistration } = require('../utils/crypto');
 const { createAssignmentsBatch, updateAssignmentStatus } = require('../services/assignmentService');
-const { syncAssignmentEarnings, createPartnerPayout } = require('../services/earningsService');
+const { syncAssignmentEarnings, createPartnerPayout, requestPartnerWithdrawal } = require('../services/earningsService');
 const {
   Counter,
   User,
@@ -16,6 +16,7 @@ const {
   InstallationVerification,
   GpsLocationLog,
   PartnerEarning,
+  WithdrawalRequest,
   ClientInvoice,
   ClientPayment,
   SupportTicket
@@ -292,13 +293,23 @@ async function seedDatabase() {
 
     const partnerCode = `PT-${String(i).padStart(4, '0')}`;
     const upi = `${name.split(' ')[0].toLowerCase()}${i}@okicici`;
+    const isTaxi = i === 21 || i === 22;
+    const city = i === 19 ? 'Kanpur' : (i === 20 ? 'Delhi' : (i === 22 ? 'Gurugram' : 'Lucknow'));
+    const cityCenter = {
+      Lucknow: baseCoords[(i - 1) % baseCoords.length],
+      Kanpur: [26.4499, 80.3319],
+      Delhi: [28.6139, 77.2090],
+      Gurugram: [28.4595, 77.0266]
+    }[city];
+    const [bLat, bLng] = cityCenter;
+
     const p = await Partner.create({
       partner_code: partnerCode,
       user_id: u._id,
       full_name: name,
       mobile,
-      city: 'Lucknow',
-      operating_zone: zone,
+      city,
+      operating_zone: city === 'Lucknow' ? zone : `${city} Central`,
       identity_doc_type: 'AADHAAR',
       identity_doc_number_encrypted: encryptText(`XXXX-XXXX-${String(1000 + i)}`),
       payout_method: 'UPI',
@@ -313,14 +324,13 @@ async function seedDatabase() {
     partners.push(p);
 
     const vehicleCode = `VH-${String(i).padStart(4, '0')}`;
-    const regNo = `UP32ER${String(4100 + i)}`;
-    const [bLat, bLng] = baseCoords[(i - 1) % baseCoords.length];
+    const regNo = isTaxi ? `UP32TX${String(5100 + i)}` : `UP32ER${String(4100 + i)}`;
     const lat = Number((bLat + ((i % 5) - 2) * 0.003).toFixed(5));
     const lng = Number((bLng + ((i % 4) - 1.5) * 0.003).toFixed(5));
 
     let lastGpsAt = null;
     let speed = 0;
-    if (i <= 16) {
+    if (i <= 16 || i === 19 || i === 20 || i === 21 || i === 22) {
       lastGpsAt = dateMinutesAgo((i % 3) + 1);
       speed = 14 + (i % 10);
     } else if (i <= 21) {
@@ -336,9 +346,10 @@ async function seedDatabase() {
       partner_id: p._id,
       registration_number: regNo,
       masked_identifier: `${vehicleCode} (${maskVehicleRegistration(regNo)})`,
-      vehicle_model: 'Mahindra Treo E-Rickshaw',
-      city: 'Lucknow',
-      operating_zone: zone,
+      vehicle_category: isTaxi ? 'TAXI_CAB' : 'E_RICKSHAW',
+      vehicle_model: isTaxi ? 'Maruti Dzire Tour Cab' : 'Mahindra Treo E-Rickshaw',
+      city,
+      operating_zone: city === 'Lucknow' ? zone : `${city} Central`,
       device_id: `DEV-${vehicleCode}`,
       gps_interval_seconds: 30,
       approval_status: approval,
@@ -362,6 +373,7 @@ async function seedDatabase() {
     { _id: 'vehicle_ad_assignments', seq: 0 },
     { _id: 'partner_earnings', seq: 0 },
     { _id: 'partner_payouts', seq: 0 },
+    { _id: 'withdrawal_requests', seq: 0 },
     { _id: 'client_invoices', seq: 2 },
     { _id: 'client_payments', seq: 2 },
     { _id: 'support_tickets', seq: 2 }
@@ -370,29 +382,35 @@ async function seedDatabase() {
   const startDate = dateDaysAgo(4);
   const endDate = new Date(Date.now() + 24 * 86400000);
 
-  // Assign 20 vehicles to Client A (CMP-0001)
+  // Assign 20 E-Rickshaws to Client A (CMP-0001) — all 4 spaces (₹200/day advertiser)
   const asnA = await createAssignmentsBatch({
     clientId: cmpA1.client_id,
     campaignId: cmpA1._id,
     creativeId: crA1._id,
     vehicleIds: vehicles.slice(0, 20).map((v) => v._id),
+    vehicleCategory: 'E_RICKSHAW',
+    adSpaces: ['Back Side', 'Left Side', 'Right Side', 'Middle Space'],
     startAt: startDate,
     plannedEndAt: endDate,
     partnerDailyRate: 75,
+    advertiserPricePerDay: 200,
     earningPolicy: 'ACTIVE_DAYS_ONLY',
     specialTerms: 'Minimum 4 hours daily city operation',
     actor: superAdmin
   });
 
-  // Assign 2 vehicles to Client B (CMP-0002)
+  // Assign 2 Taxi/Cab vehicles (VH-0021 & VH-0022) to Client B (CMP-0002) with both Taxi spaces
   await createAssignmentsBatch({
     clientId: cmpB1.client_id,
     campaignId: cmpB1._id,
     creativeId: crB1._id,
     vehicleIds: vehicles.slice(20, 22).map((v) => v._id),
+    vehicleCategory: 'TAXI_CAB',
+    adSpaces: ['Roof / Luggage Carrier', 'Rear View Mirror'],
     startAt: startDate,
     plannedEndAt: new Date(Date.now() + 5 * 86400000),
-    partnerDailyRate: 80,
+    partnerDailyRate: 300,
+    advertiserPricePerDay: 500,
     earningPolicy: 'ACTIVE_DAYS_ONLY',
     actor: superAdmin
   });
@@ -472,8 +490,9 @@ async function seedDatabase() {
   }
   await GpsLocationLog.insertMany(gpsDocs);
 
-  // Sync earnings & record sample payout for Partner 1
+  // Sync earnings & record sample payout for Partner 1, and a sample pending withdrawal for Partner 2
   await syncAssignmentEarnings(asnA[0].id, null, financeAdmin);
+  await syncAssignmentEarnings(asnA[1].id, null, financeAdmin);
   const p1Pending = await PartnerEarning.find({ partner_id: partners[0]._id, payout_status: 'PENDING' }).limit(2).lean();
   if (p1Pending.length > 0) {
     await createPartnerPayout({
@@ -487,6 +506,14 @@ async function seedDatabase() {
       actor: financeAdmin
     });
   }
+  await requestPartnerWithdrawal({
+    partnerId: partners[1]._id,
+    amount: 100,
+    payoutMethod: 'UPI',
+    notes: 'Seeded pending driver withdrawal request',
+    idempotencyKey: 'SEED-WDR-PT0002',
+    actor: partners[1].user_id
+  }).catch(() => {});
 
   // Client Invoices & Receipts
   const inv1 = await ClientInvoice.create({

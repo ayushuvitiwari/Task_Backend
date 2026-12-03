@@ -146,13 +146,18 @@ async function listClientCampaignsAndVehicles(req, res) {
         assignment_code: row.assignment_code,
         vehicle_id: String(v?._id),
         vehicle_code: v?.vehicle_code,
+        vehicle_category: row.vehicle_category || v?.vehicle_category || 'E_RICKSHAW',
         masked_identifier: v?.masked_identifier,
-        city: v?.city,
+        city: row.city || v?.city,
         operating_zone: v?.operating_zone,
+        ad_spaces: row.ad_spaces || [],
         status: row.status,
         start_at: row.start_at,
         planned_end_at: row.planned_end_at,
         actual_end_at: row.actual_end_at,
+        total_valid_days: row.total_valid_days || 0,
+        advertiser_price_per_day: row.advertiser_price_per_day || 0,
+        total_advertiser_price: row.total_advertiser_price || 0,
         active_days: Number((daysByAsn.get(String(row._id)) || 0).toFixed(2)),
         physical_verified: Boolean(row.physical_verified),
         physical_cover_status: v?.physical_cover_status,
@@ -236,7 +241,7 @@ async function getClientVehicleDetail(req, res) {
     rawPoints = await GpsLocationLog.find({
       vehicle_id: assignment.vehicle_id._id,
       recorded_at: { $gte: minDate, $lte: maxDate }
-    }).sort({ recorded_at: 1 }).limit(500).lean();
+    }).sort({ recorded_at: 1 }).limit(2000).lean();
   }
 
   const routePoints = rawPoints.map((pt) => applyClientGpsPolicy(pt, detailLevel)).filter(Boolean);

@@ -3,7 +3,13 @@ const { nextCode, getSetting } = require('../utils/codes');
 const { computeGpsFreshness } = require('../utils/gps');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog, createNotification } = require('../utils/audit');
-const { getPartnerEarningsSummary } = require('../services/earningsService');
+const { emitVehicleLocation } = require('../utils/realtime');
+const {
+  getPartnerEarningsSummary,
+  syncAssignmentEarnings,
+  requestPartnerWithdrawal
+} = require('../services/earningsService');
+const { expireOverdueAssignments } = require('../services/assignmentService');
 const { AppError } = require('../middleware/error');
 const {
   Partner,
@@ -11,6 +17,7 @@ const {
   VehicleAdAssignment,
   PartnerEarning,
   PartnerPayout,
+  WithdrawalRequest,
   SupportTicket,
   GpsLocationLog,
   User,
@@ -19,6 +26,7 @@ const {
 
 async function getPartnerAds(req, res) {
   const partnerId = req.partnerId;
+  await expireOverdueAssignments().catch(() => {});
 
   const [partner, vehicle, activeOrPaused, previousAdsDocs, openAdRequest, allEarnings] = await Promise.all([
     Partner.findById(partnerId).select('partner_code approval_status approval_reason').lean(),
@@ -29,7 +37,7 @@ async function getPartnerAds(req, res) {
       .populate('creative_id', 'title artwork_url cover_size material')
       .sort({ _id: -1 })
       .lean(),
-    VehicleAdAssignment.find({ partner_id: partnerId, status: { $in: ['STOPPED', 'COMPLETED', 'REPLACED'] } })
+    VehicleAdAssignment.find({ partner_id: partnerId, status: { $in: ['STOPPED', 'COMPLETED', 'REPLACED', 'EXPIRED'] } })
       .populate('campaign_id', 'name')
       .populate('client_id', 'brand_name company_name')
       .populate('creative_id', 'title artwork_url')
@@ -197,27 +205,39 @@ async function createAdRequest(req, res) {
 
 async function getPartnerEarnings(req, res) {
   const partnerId = req.partnerId;
+  await expireOverdueAssignments().catch(() => {});
 
-  const [summary, currentAsn, ledgerDocs, payouts] = await Promise.all([
+  const activeForSync = await VehicleAdAssignment.find({ partner_id: partnerId, status: 'ACTIVE' })
+    .select('_id')
+    .lean();
+  const todayStr = new Date().toISOString().slice(0, 10);
+  for (const a of activeForSync) {
+    await syncAssignmentEarnings(a._id, todayStr, req.user).catch(() => {});
+  }
+
+  const [summary, currentAsn, ledgerDocs, payouts, withdrawalDocs] = await Promise.all([
     getPartnerEarningsSummary(partnerId),
     VehicleAdAssignment.findOne({ partner_id: partnerId, status: { $in: ['ACTIVE', 'PAUSED'] } })
       .populate('campaign_id', 'name')
+      .populate('client_id', 'company_name brand_name')
       .lean(),
     PartnerEarning.find({ partner_id: partnerId })
       .populate({
         path: 'assignment_id',
-        select: 'assignment_code campaign_id',
+        select: 'assignment_code campaign_id ad_spaces',
         populate: { path: 'campaign_id', select: 'name' }
       })
       .populate('payout_id', 'payout_code transaction_reference')
       .sort({ earning_date: -1, _id: -1 })
       .limit(120)
       .lean(),
-    PartnerPayout.find({ partner_id: partnerId }).sort({ _id: -1 }).lean()
+    PartnerPayout.find({ partner_id: partnerId }).sort({ _id: -1 }).lean(),
+    WithdrawalRequest.find({ partner_id: partnerId }).sort({ _id: -1 }).lean()
   ]);
 
   let currentAdEarning = null;
   if (currentAsn) {
+    const adMatch = (summary.ad_wise_earnings || []).find((a) => String(a.assignment_id) === String(currentAsn._id));
     const rows = await PartnerEarning.find({ assignment_id: currentAsn._id }).lean();
     const eligibleDays = rows.filter((r) => r.entry_type === 'DAILY_ACCRUAL').reduce((s, r) => s + Number(r.eligible_days || 0), 0);
     const earned = rows.reduce((s, r) => s + (r.entry_type === 'DEDUCTION' ? -Number(r.amount) : Number(r.amount)), 0);
@@ -226,6 +246,12 @@ async function getPartnerEarnings(req, res) {
       assignment_code: currentAsn.assignment_code,
       partner_daily_rate: currentAsn.partner_daily_rate,
       campaign_name: currentAsn.campaign_id?.name,
+      shop_name: currentAsn.client_id?.company_name || currentAsn.client_id?.brand_name,
+      ad_spaces: currentAsn.ad_spaces || [],
+      total_valid_days: adMatch?.total_valid_days || currentAsn.total_valid_days || 0,
+      completed_days: adMatch?.completed_days || 0,
+      remaining_days: adMatch?.remaining_days || 0,
+      future_earning: adMatch?.future_earning || 0,
       eligible_days: Number(eligibleDays.toFixed(2)),
       earned_amount: Number(earned.toFixed(2))
     };
@@ -235,6 +261,7 @@ async function getPartnerEarnings(req, res) {
     ...serialize(e),
     assignment_code: e.assignment_id?.assignment_code,
     campaign_name: e.assignment_id?.campaign_id?.name,
+    ad_spaces: e.assignment_id?.ad_spaces || [],
     payout_code: e.payout_id?.payout_code,
     payout_ref: e.payout_id?.transaction_reference
   }));
@@ -243,8 +270,33 @@ async function getPartnerEarnings(req, res) {
     summary,
     current_ad_earning: currentAdEarning,
     ledger,
-    payouts: payouts.map(serialize)
+    payouts: payouts.map(serialize),
+    withdrawals: withdrawalDocs.map(serialize)
   });
+}
+
+async function getPartnerWithdrawals(req, res) {
+  const [summary, docs] = await Promise.all([
+    getPartnerEarningsSummary(req.partnerId),
+    WithdrawalRequest.find({ partner_id: req.partnerId }).sort({ _id: -1 }).lean()
+  ]);
+  res.json({
+    summary,
+    withdrawals: docs.map(serialize)
+  });
+}
+
+async function createPartnerWithdrawal(req, res) {
+  const { amount, payout_method, notes, idempotency_key } = req.body || {};
+  const result = await requestPartnerWithdrawal({
+    partnerId: req.partnerId,
+    amount,
+    payoutMethod: payout_method,
+    notes,
+    idempotencyKey: idempotency_key || req.headers['idempotency-key'] || null,
+    actor: req.user
+  });
+  res.status(result.duplicate_prevented ? 200 : 201).json(result);
 }
 
 async function getPartnerProfile(req, res) {
@@ -322,10 +374,10 @@ async function updateGpsConsent(req, res) {
   if (consent_given) update.gps_consent_at = new Date();
   await Partner.updateOne({ _id: partnerId }, { $set: update });
 
-  if (gps_interval_seconds) {
+  if (gps_interval_seconds !== undefined) {
     await Vehicle.updateMany(
       { partner_id: partnerId },
-      { $set: { gps_interval_seconds: Math.max(10, Number(gps_interval_seconds)) } }
+      { $set: { gps_interval_seconds: Math.max(1, Number(gps_interval_seconds)) } }
     );
   }
 
@@ -348,7 +400,10 @@ async function uploadGpsPoints(req, res) {
     throw new AppError(400, 'At least one GPS coordinate payload is required');
   }
 
-  const activeAssignment = await VehicleAdAssignment.findOne({ vehicle_id: vehicle._id, status: 'ACTIVE' }).select('_id').lean();
+  const activeAssignment = await VehicleAdAssignment.findOne({ vehicle_id: vehicle._id, status: { $in: ['ACTIVE', 'PAUSED'] } })
+    .populate('client_id', 'company_name brand_name gps_detail_level')
+    .populate('campaign_id', 'name')
+    .lean();
   const docsToInsert = [];
   let latestPoint = null;
 
@@ -399,9 +454,19 @@ async function uploadGpsPoints(req, res) {
     await vehicle.save();
   }
 
+  const freshness = await computeGpsFreshness(vehicle.last_gps_at);
+
+  emitVehicleLocation({
+    vehicle,
+    partner,
+    activeAssignment,
+    gpsFreshness: freshness,
+    clientDetailLevel: activeAssignment?.client_id?.gps_detail_level || 'PRECISE'
+  });
+
   res.status(201).json({
     uploaded_count: docsToInsert.length,
-    gps_freshness: await computeGpsFreshness(vehicle.last_gps_at),
+    gps_freshness: freshness,
     last_location: {
       last_gps_at: vehicle.last_gps_at,
       last_gps_lat: vehicle.last_gps_lat,
@@ -470,6 +535,8 @@ module.exports = {
   getPartnerAds,
   createAdRequest,
   getPartnerEarnings,
+  getPartnerWithdrawals,
+  createPartnerWithdrawal,
   getPartnerProfile,
   updatePartnerProfile,
   updateGpsConsent,

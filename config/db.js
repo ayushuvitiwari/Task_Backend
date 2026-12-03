@@ -1,7 +1,16 @@
 const dns = require('node:dns');
 const mongoose = require('mongoose');
 const env = require('./env');
-const { RolePermission, SystemSetting, User, VehicleAdAssignment } = require('../model');
+const {
+  RolePermission,
+  SystemSetting,
+  User,
+  VehicleAdAssignment,
+  AdSpaceCatalog,
+  CityAdPricing,
+  WithdrawalRequest,
+  Counter
+} = require('../model');
 
 const ROLE_DEFINITIONS = [
   {
@@ -187,6 +196,51 @@ async function ensureRolesAndSettings() {
       { upsert: true }
     );
   }
+
+  const defaultSpaces = [
+    { space_code: 'ER_BACK_SIDE', vehicle_category: 'E_RICKSHAW', name: 'Back Side', default_advertiser_price_per_day: 50, default_driver_payment_per_day: 20, description: 'Rear stepney / back panel advertisement space' },
+    { space_code: 'ER_LEFT_SIDE', vehicle_category: 'E_RICKSHAW', name: 'Left Side', default_advertiser_price_per_day: 50, default_driver_payment_per_day: 20, description: 'Left exterior panel space' },
+    { space_code: 'ER_RIGHT_SIDE', vehicle_category: 'E_RICKSHAW', name: 'Right Side', default_advertiser_price_per_day: 50, default_driver_payment_per_day: 20, description: 'Right exterior panel space' },
+    { space_code: 'ER_MIDDLE_SPACE', vehicle_category: 'E_RICKSHAW', name: 'Middle Space', default_advertiser_price_per_day: 50, default_driver_payment_per_day: 20, description: 'Interior / middle passenger partition space' },
+    { space_code: 'TX_ROOF_CARRIER', vehicle_category: 'TAXI_CAB', name: 'Roof / Luggage Carrier', default_advertiser_price_per_day: 200, default_driver_payment_per_day: 80, description: 'Rooftop / luggage carrier display board' },
+    { space_code: 'TX_REAR_VIEW_MIRROR', vehicle_category: 'TAXI_CAB', name: 'Rear View Mirror', default_advertiser_price_per_day: 300, default_driver_payment_per_day: 120, description: 'Interior rear view mirror branding tag/screen' }
+  ];
+
+  for (const sp of defaultSpaces) {
+    await AdSpaceCatalog.updateOne(
+      { space_code: sp.space_code },
+      { $setOnInsert: { ...sp, is_active: true } },
+      { upsert: true }
+    );
+  }
+
+  // Seed default city-wise pricing for key cities only if city_ad_pricing is empty
+  const existingPricingCount = await CityAdPricing.countDocuments();
+  if (existingPricingCount === 0) {
+    const defaultCities = ['Lucknow', 'Kanpur', 'Delhi', 'Gurugram'];
+    let seq = 0;
+    const rows = [];
+    for (const city of defaultCities) {
+      for (const sp of defaultSpaces) {
+        seq += 1;
+        rows.push({
+          pricing_code: `PRC-${String(seq).padStart(4, '0')}`,
+          city,
+          city_lower: city.toLowerCase(),
+          vehicle_category: sp.vehicle_category,
+          ad_space: sp.name,
+          advertiser_price_per_day: sp.default_advertiser_price_per_day,
+          driver_payment_per_day: sp.default_driver_payment_per_day,
+          monthly_discount_pct: 5,
+          quarterly_discount_pct: 10,
+          half_yearly_discount_pct: 15,
+          status: 'ACTIVE'
+        });
+      }
+    }
+    await CityAdPricing.insertMany(rows);
+    await Counter.findByIdAndUpdate('city_ad_pricing', { $max: { seq } }, { upsert: true });
+  }
 }
 
 function normalizeMongoUri(rawUri) {
@@ -225,8 +279,13 @@ async function connectDb(customUri) {
   }
 
   if (!initialized) {
-    await User.init();
-    await VehicleAdAssignment.init();
+    await Promise.all([
+      User.init(),
+      VehicleAdAssignment.init(),
+      AdSpaceCatalog.init(),
+      CityAdPricing.init(),
+      WithdrawalRequest.init()
+    ]);
     await ensureRolesAndSettings();
     initialized = true;
   }

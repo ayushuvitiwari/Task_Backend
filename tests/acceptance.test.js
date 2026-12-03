@@ -14,10 +14,12 @@ process.env.MONGO_URI = parsedUri.toString();
 process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
 process.env.NODE_ENV = 'test';
 
+const http = require('node:http');
 const { createApp } = require('../app');
 const { connectDb, closeDb } = require('../config/db');
 const { seedDatabase } = require('../scripts/seed');
-const { PartnerEarning } = require('../model');
+const { initSocket } = require('../utils/realtime');
+const { PartnerEarning, VehicleAdAssignment } = require('../model');
 
 let server;
 let baseUrl;
@@ -42,8 +44,10 @@ test.before(async () => {
   await seedDatabase();
 
   const app = createApp();
+  server = http.createServer(app);
+  initSocket(server);
   await new Promise((resolve) => {
-    server = app.listen(0, '127.0.0.1', () => {
+    server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
       baseUrl = `http://127.0.0.1:${addr.port}`;
       resolve();
@@ -303,4 +307,282 @@ test('Extra Security & Finance checks: Finance role isolation, session revocatio
   assert.equal(logoutRes.status, 200);
   const afterLogout = await api('GET', '/api/auth/me', null, finToken);
   assert.equal(afterLogout.status, 401);
+});
+
+test('1-second GPS tracking interval & saved movement path retrieval', async () => {
+  const pLogin = await api('POST', '/api/auth/partner/login', { mobile: '9810000001', password: 'Partner@123' });
+  assert.equal(pLogin.status, 200);
+  const pToken = pLogin.data.access_token;
+
+  const consentRes = await api('POST', '/api/partner/gps-consent', {
+    consent_given: true,
+    gps_interval_seconds: 1
+  }, pToken);
+  assert.equal(consentRes.status, 200);
+  assert.equal(consentRes.data.gps_config.interval_seconds, 1);
+
+  const now = Date.now();
+  const gpsRes = await api('POST', '/api/partner/gps', {
+    points: [
+      { latitude: 26.8471, longitude: 80.9471, speed: 18, recorded_at: new Date(now - 2000).toISOString() },
+      { latitude: 26.8475, longitude: 80.9476, speed: 19, recorded_at: new Date(now - 1000).toISOString() },
+      { latitude: 26.8479, longitude: 80.9481, speed: 20, recorded_at: new Date(now).toISOString() }
+    ]
+  }, pToken);
+  assert.equal(gpsRes.status, 201);
+  assert.equal(gpsRes.data.uploaded_count, 3);
+  assert.equal(gpsRes.data.gps_freshness.status, 'ONLINE');
+
+  const cLogin = await api('POST', '/api/auth/client/login', { identifier: 'owner@metrofresh.in', password: 'Client@123' });
+  const camps = await api('GET', '/api/client/campaigns', null, cLogin.data.access_token);
+  const v1 = camps.data.campaigns.find((c) => c.campaign_code === 'CMP-0001').vehicles.find((v) => v.vehicle_code === 'VH-0001');
+  const detail = await api('GET', `/api/client/vehicles/${v1.assignment_id}`, null, cLogin.data.access_token);
+  assert.equal(detail.status, 200);
+  assert.ok(detail.data.route_points.some((pt) => Number(pt.latitude) === 26.8479));
+});
+
+test('E-Rickshaw 4-space pricing (₹200/day), Taxi/Cab future spaces & City-wise pricing update', async () => {
+  const erAll = await api(
+    'GET',
+    '/api/admin/pricing/calculate?city=Lucknow&vehicle_category=E_RICKSHAW&spaces=Back%20Side,Left%20Side,Right%20Side,Middle%20Space&start_date=2026-12-01&end_date=2026-12-30',
+    null,
+    adminToken
+  );
+  assert.equal(erAll.status, 200);
+  assert.equal(erAll.data.advertiser_price_per_day, 200);
+  assert.equal(erAll.data.total_valid_days, 30);
+  assert.equal(erAll.data.total_advertiser_price, 6000);
+
+  const erOne = await api(
+    'GET',
+    '/api/admin/pricing/calculate?city=Kanpur&vehicle_category=E_RICKSHAW&spaces=Back%20Side&start_date=2026-12-01&end_date=2026-12-30',
+    null,
+    adminToken
+  );
+  assert.equal(erOne.status, 200);
+  assert.equal(erOne.data.advertiser_price_per_day, 50);
+  assert.equal(erOne.data.total_advertiser_price, 1500);
+
+  const updateKanpur = await api('POST', '/api/admin/pricing', {
+    city: 'Kanpur',
+    vehicle_category: 'E_RICKSHAW',
+    ad_space: 'Back Side',
+    advertiser_price_per_day: 60,
+    driver_payment_per_day: 35,
+    status: 'ACTIVE'
+  }, adminToken);
+  assert.ok([200, 201].includes(updateKanpur.status));
+
+  const afterUpd = await api(
+    'GET',
+    '/api/admin/pricing/calculate?city=Kanpur&vehicle_category=E_RICKSHAW&spaces=Back%20Side&start_date=2026-12-01&end_date=2026-12-30',
+    null,
+    adminToken
+  );
+  assert.equal(afterUpd.data.advertiser_price_per_day, 60);
+  assert.equal(afterUpd.data.driver_payment_per_day, 35);
+
+  // Add future Taxi/Cab advertisement space
+  const newSpaceRes = await api('POST', '/api/admin/spaces', {
+    vehicle_category: 'TAXI_CAB',
+    name: 'Rear Windshield',
+    default_advertiser_price_per_day: 150,
+    default_driver_payment_per_day: 90,
+    description: 'Rear windshield perforated vinyl wrap'
+  }, adminToken);
+  assert.equal(newSpaceRes.status, 201);
+
+  const taxiCalc = await api(
+    'GET',
+    '/api/admin/pricing/calculate?city=Delhi&vehicle_category=TAXI_CAB&spaces=Roof%20/%20Luggage%20Carrier,Rear%20View%20Mirror,Rear%20Windshield&start_date=2026-12-01&end_date=2026-12-10',
+    null,
+    adminToken
+  );
+  assert.equal(taxiCalc.status, 200);
+  assert.equal(taxiCalc.data.advertiser_price_per_day, 650);
+  assert.equal(taxiCalc.data.total_advertiser_price, 6500);
+});
+
+test('Single-Shop-Per-Vehicle rule blocks Shop B until Shop A expires & frees vehicle', async () => {
+  const onboardRes = await api('POST', '/api/admin/partners', {
+    full_name: 'Vikram Singh Test',
+    mobile: '9899001122',
+    city: 'Lucknow',
+    operating_zone: 'Alambagh',
+    vehicle_category: 'E_RICKSHAW',
+    registration_number: 'UP32ER9901',
+    upi_id: 'vikram@upi',
+    auto_approve: true
+  }, adminToken);
+  assert.equal(onboardRes.status, 201);
+  const newVehId = onboardRes.data.vehicle.id;
+
+  const campRes = await api('GET', '/api/admin/campaigns', null, adminToken);
+  const cmp1 = campRes.data.campaigns.find((c) => c.campaign_code === 'CMP-0001');
+  const cmp2 = campRes.data.campaigns.find((c) => c.campaign_code === 'CMP-0002');
+  const [cmp1Det, cmp2Det] = await Promise.all([
+    api('GET', `/api/admin/campaigns/${cmp1.id}`, null, adminToken),
+    api('GET', `/api/admin/campaigns/${cmp2.id}`, null, adminToken)
+  ]);
+
+  const startStr = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  const endStr = new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 10);
+
+  // Assign Shop A with 2 spaces
+  const assignA = await api('POST', '/api/admin/assignments', {
+    client_id: cmp1.client_id,
+    campaign_id: cmp1.id,
+    creative_id: cmp1Det.data.creatives[0].id,
+    city: 'Lucknow',
+    vehicle_category: 'E_RICKSHAW',
+    ad_spaces: ['Back Side', 'Left Side'],
+    vehicle_ids: [newVehId],
+    start_at: `${startStr}T00:00:00Z`,
+    planned_end_at: `${endStr}T23:59:59Z`
+  }, adminToken);
+  assert.equal(assignA.status, 201);
+  assert.deepEqual(assignA.data.assignments[0].ad_spaces, ['Back Side', 'Left Side']);
+  assert.equal(assignA.data.assignments[0].advertiser_price_per_day, 100);
+
+  // Same Shop A can expand to all 4 spaces (₹200/day)
+  const addSpaces = await api('PATCH', `/api/admin/assignments/${assignA.data.assignments[0].id}/spaces`, {
+    ad_spaces: ['Back Side', 'Left Side', 'Right Side', 'Middle Space']
+  }, adminToken);
+  assert.equal(addSpaces.status, 200);
+  assert.equal(addSpaces.data.assignment.advertiser_price_per_day, 200);
+
+  // Shop B MUST be blocked on the same vehicle while Shop A is active
+  const assignBBlocked = await api('POST', '/api/admin/assignments', {
+    client_id: cmp2.client_id,
+    campaign_id: cmp2.id,
+    creative_id: cmp2Det.data.creatives[0].id,
+    city: 'Lucknow',
+    vehicle_category: 'E_RICKSHAW',
+    ad_spaces: ['Right Side'],
+    vehicle_ids: [newVehId]
+  }, adminToken);
+  assert.equal(assignBBlocked.status, 409);
+  assert.match(assignBBlocked.data.error, /one shop\/company/i);
+
+  // Simulate validity period ending in past and trigger auto-expiry
+  await VehicleAdAssignment.updateOne(
+    { _id: assignA.data.assignments[0].id },
+    { $set: { planned_end_at: new Date(Date.now() - 3600000) } }
+  );
+  const expRes = await api('POST', '/api/admin/assignments/expire-overdue', {}, adminToken);
+  assert.equal(expRes.status, 200);
+  assert.ok(expRes.data.expired_count >= 1);
+
+  // Now Shop B can book that freed vehicle!
+  const assignBAfterExpiry = await api('POST', '/api/admin/assignments', {
+    client_id: cmp2.client_id,
+    campaign_id: cmp2.id,
+    creative_id: cmp2Det.data.creatives[0].id,
+    city: 'Lucknow',
+    vehicle_category: 'E_RICKSHAW',
+    ad_spaces: ['Back Side', 'Right Side'],
+    vehicle_ids: [newVehId],
+    start_at: `${new Date().toISOString().slice(0, 10)}T00:00:00Z`,
+    planned_end_at: `${endStr}T23:59:59Z`
+  }, adminToken);
+  assert.equal(assignBAfterExpiry.status, 201);
+});
+
+test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject refund & Paid flow', async () => {
+  const pLogin = await api('POST', '/api/auth/partner/login', { mobile: '9810000003', password: 'Partner@123' });
+  assert.equal(pLogin.status, 200);
+  const pToken = pLogin.data.access_token;
+
+  const earnBefore = await api('GET', '/api/partner/earnings', null, pToken);
+  assert.equal(earnBefore.status, 200);
+  const s0 = earnBefore.data.summary;
+  assert.ok(s0.total_earnings > 0);
+  assert.ok(s0.available_balance > 0);
+  assert.ok(s0.future_earning > 0);
+  assert.ok(s0.completed_days > 0);
+  assert.ok(s0.remaining_days > 0);
+  assert.ok(Array.isArray(s0.ad_wise_earnings) && s0.ad_wise_earnings.length >= 1);
+
+  // Cannot withdraw future earnings or more than available balance
+  const overdraw = await api('POST', '/api/partner/withdrawals', {
+    amount: s0.available_balance + s0.future_earning + 50,
+    payout_method: 'UPI',
+    idempotency_key: 'WDR-OVERDRAW-TEST'
+  }, pToken);
+  assert.equal(overdraw.status, 400);
+
+  // Request ₹50 withdrawal
+  const wReq1 = await api('POST', '/api/partner/withdrawals', {
+    amount: 50,
+    payout_method: 'UPI',
+    idempotency_key: 'WDR-TEST-KEY-1'
+  }, pToken);
+  assert.equal(wReq1.status, 201);
+  const w1Id = wReq1.data.withdrawal.id;
+
+  // Duplicate idempotency_key must return existing record without double-deducting
+  const wReqDup = await api('POST', '/api/partner/withdrawals', {
+    amount: 50,
+    payout_method: 'UPI',
+    idempotency_key: 'WDR-TEST-KEY-1'
+  }, pToken);
+  assert.equal(wReqDup.status, 200);
+  assert.equal(wReqDup.data.duplicate_prevented, true);
+
+  const earnPending = await api('GET', '/api/partner/earnings', null, pToken);
+  assert.equal(earnPending.data.summary.available_balance, Number((s0.available_balance - 50).toFixed(2)));
+  assert.equal(earnPending.data.summary.pending_withdrawal, 50);
+
+  // Reject withdrawal -> restores Available Balance back to s0.available_balance
+  const rejectRes = await api('PATCH', `/api/admin/finance/withdrawals/${w1Id}`, {
+    action: 'REJECT',
+    rejection_reason: 'UPI verification retry'
+  }, adminToken);
+  assert.equal(rejectRes.status, 200);
+  assert.equal(rejectRes.data.withdrawal.status, 'REJECTED');
+
+  const earnRestored = await api('GET', '/api/partner/earnings', null, pToken);
+  assert.equal(earnRestored.data.summary.available_balance, s0.available_balance);
+  assert.equal(earnRestored.data.summary.pending_withdrawal, 0);
+
+  // Second request -> Approve -> Mark Paid
+  const wReq2 = await api('POST', '/api/partner/withdrawals', {
+    amount: 50,
+    payout_method: 'UPI',
+    idempotency_key: 'WDR-TEST-KEY-2'
+  }, pToken);
+  assert.equal(wReq2.status, 201);
+  const w2Id = wReq2.data.withdrawal.id;
+
+  const approveRes = await api('PATCH', `/api/admin/finance/withdrawals/${w2Id}`, { action: 'APPROVE' }, adminToken);
+  assert.equal(approveRes.status, 200);
+  assert.equal(approveRes.data.withdrawal.status, 'APPROVED');
+
+  const paidRes = await api('PATCH', `/api/admin/finance/withdrawals/${w2Id}`, {
+    action: 'MARK_PAID',
+    payment_method: 'UPI',
+    transaction_id: 'UTR-EVJ-992200'
+  }, adminToken);
+  assert.equal(paidRes.status, 200);
+  assert.equal(paidRes.data.withdrawal.status, 'PAID');
+  assert.equal(paidRes.data.withdrawal.transaction_id, 'UTR-EVJ-992200');
+
+  const earnAfterPaid = await api('GET', '/api/partner/earnings', null, pToken);
+  assert.equal(earnAfterPaid.data.summary.withdrawn_amount, Number((s0.withdrawn_amount + 50).toFixed(2)));
+  assert.equal(earnAfterPaid.data.summary.available_balance, Number((s0.available_balance - 50).toFixed(2)));
+});
+
+test('Socket.IO endpoint mounted & GPS endpoint serves vehicle/driver metadata', async () => {
+  const sioRes = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`);
+  assert.equal(sioRes.status, 200);
+  const sioText = await sioRes.text();
+  assert.match(sioText, /"sid":/);
+
+  const vehRes = await api('GET', '/api/admin/vehicles', null, adminToken);
+  assert.equal(vehRes.status, 200);
+  const taxiVeh = vehRes.data.vehicles.find((v) => v.vehicle_category === 'TAXI_CAB');
+  assert.ok(taxiVeh);
+  assert.ok(taxiVeh.partner_name);
+  assert.ok(taxiVeh.partner_mobile);
+  assert.ok(Array.isArray(taxiVeh.active_ad_spaces) && taxiVeh.active_ad_spaces.length === 2);
 });

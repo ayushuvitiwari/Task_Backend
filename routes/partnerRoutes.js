@@ -9,6 +9,8 @@ router.use(authenticate, requirePortal('PARTNER'), requirePartnerSelf);
 router.get('/ads', partnerController.getPartnerAds);
 router.post('/ad-request', partnerController.createAdRequest);
 router.get('/earnings', partnerController.getPartnerEarnings);
+router.get('/withdrawals', partnerController.getPartnerWithdrawals);
+router.post('/withdrawals', partnerController.createPartnerWithdrawal);
 router.get('/profile', partnerController.getPartnerProfile);
 router.patch('/profile', partnerController.updatePartnerProfile);
 router.post('/gps-consent', partnerController.updateGpsConsent);
